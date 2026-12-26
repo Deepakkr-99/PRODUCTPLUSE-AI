@@ -1,0 +1,32 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Dependencies
+node_modules/
+backend/node_modules/
+frontend/node_modules/
+
+# Frontend build output
+frontend/dist/
+
+# Python virtual environments and caches
+ml-service/venv/
+venv/
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Raw datasets (large files, keep locally)
+ml-service/datasets/
+
+# Logs and OS files
+*.log
+.DS_Store
+Thumbs.db
+
+.backups/
+
+ml-service/models/*.pkl
