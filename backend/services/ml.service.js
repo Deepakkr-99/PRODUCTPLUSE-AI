@@ -4,7 +4,7 @@ const ML_URL = (process.env.ML_SERVICE_URL || "http://127.0.0.1:8000").replace(/
 
 const mlClient = axios.create({
     baseURL: ML_URL,
-    timeout: 20000
+    timeout: 60000
 });
 
 const getHealth = async () => {

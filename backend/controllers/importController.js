@@ -1,11 +1,12 @@
 const crypto = require("crypto");
 const mongoose = require("mongoose");
 const csv = require("csv-parser");
-const { Readable } = require("stream");
+const { Readable } = require("stream")
 
 const importModel = require("../models/import.model");
 const importRecordModel = require("../models/importRecord.model");
-const { detectDatasetType, detectCurrencyFromSample } = require("../utils/dataHelpers");
+const { detectDatasetType, detectCurrencyFromSample } = require("../utils/dataHelpers")
+const { clearUserMlCache } = require("./ml.controller")
 
 // Helper to count actual stored records per importId for a user
 const getStoredRecordCounts = async (owner) => {
@@ -178,6 +179,9 @@ const importCSV = async (req, res) => {
             await importRecordModel.insertMany(records);
         }
 
+        // Clear cached ML results for this user because new data was uploaded
+        clearUserMlCache(req.user._id);
+
         return res.status(201).json({
             message: "CSV data imported successfully!",
             importId: createdImport._id,
@@ -279,6 +283,9 @@ const deleteImport = async (req, res) => {
             _id: targetImport._id,
             owner: req.user._id
         });
+
+        // Clear cached ML results for this user because a dataset was deleted
+        clearUserMlCache(req.user._id);
 
         return res.status(200).json({
             message: `"${targetImport.fileName}" deleted successfully.`,

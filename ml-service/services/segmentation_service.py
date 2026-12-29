@@ -11,9 +11,12 @@ def _describe_cluster_from_rfm(
     avg_monetary: float,
     overall_median_monetary: float,
     has_recency: bool,
+    median_monetary: float | None = None,
 ) -> dict:
     """Assign an honest segment label and description strictly from actual RFM values."""
-    high_spend = avg_monetary >= max(overall_median_monetary * 1.25, 0.01) if overall_median_monetary > 0 else avg_monetary > 0
+    # Use the cluster's median monetary value so a few extreme spenders do not skew the label
+    cluster_spend = median_monetary if median_monetary is not None else avg_monetary
+    high_spend = cluster_spend >= max(overall_median_monetary * 1.25, 0.01) if overall_median_monetary > 0 else cluster_spend > 0
     is_repeat = avg_frequency >= 1.5
     freq_text = (
         f"repeat buyers (~{avg_frequency:.2f} orders avg)"
@@ -148,7 +151,6 @@ def _describe_cluster_from_rfm(
 def _build_segment_summary(df: pd.DataFrame, label_map: dict, has_recency: bool) -> list:
     total_customers = len(df)
     grand_total_revenue = float(df["monetary"].sum())
-    overall_median_monetary = float(df["monetary"].median()) if not df.empty else 0.0
     segments = []
 
     for cluster_id, meta in label_map.items():
@@ -160,6 +162,7 @@ def _build_segment_summary(df: pd.DataFrame, label_map: dict, has_recency: bool)
         avg_recency = round(float(group["recencyDays"].mean()), 1) if has_recency else None
         avg_frequency = round(float(group["frequency"].mean()), 2)
         avg_monetary = round(float(group["monetary"].mean()), 2)
+        median_monetary = round(float(group["monetary"].median()), 2)
         total_revenue = round(float(group["monetary"].sum()), 2)
         revenue_share = (
             round((total_revenue / grand_total_revenue) * 100, 1)
@@ -177,45 +180,30 @@ def _build_segment_summary(df: pd.DataFrame, label_map: dict, has_recency: bool)
             "avgRecency": avg_recency,
             "avgFrequency": avg_frequency,
             "avgMonetary": avg_monetary,
+            "medianMonetary": median_monetary,
             "totalRevenue": total_revenue,
             "_priority": meta["priority"]
         })
 
-    # Merge any duplicate semantic labels cleanly and refresh description from merged averages
-    merged = {}
-    for seg in segments:
-        key = seg["key"]
-        if key not in merged:
-            merged[key] = seg
-        else:
-            prev = merged[key]
-            total_c = prev["count"] + seg["count"]
-            prev["avgFrequency"] = round(
-                (prev["avgFrequency"] * prev["count"] + seg["avgFrequency"] * seg["count"]) / total_c, 2
-            )
-            prev["totalRevenue"] = round(prev["totalRevenue"] + seg["totalRevenue"], 2)
-            prev["revenueShare"] = (
-                round((prev["totalRevenue"] / grand_total_revenue) * 100, 1)
-                if grand_total_revenue > 0
-                else 0.0
-            )
-            prev["avgMonetary"] = round(prev["totalRevenue"] / total_c, 2) if total_c else 0.0
-            if has_recency and prev["avgRecency"] is not None and seg["avgRecency"] is not None:
-                prev["avgRecency"] = round(
-                    (prev["avgRecency"] * prev["count"] + seg["avgRecency"] * seg["count"]) / total_c, 1
-                )
-            prev["count"] = total_c
-            prev["percentage"] = round((total_c / total_customers) * 100, 1) if total_customers else 0.0
-            refreshed = _describe_cluster_from_rfm(
-                prev["avgRecency"], prev["avgFrequency"], prev["avgMonetary"], overall_median_monetary, has_recency
-            )
-            prev["name"] = refreshed["name"]
-            prev["description"] = refreshed["description"]
-            prev["_priority"] = refreshed["priority"]
+    # Keep every cluster separate (do NOT silently merge clusters with the same name).
+    # If two or more clusters share a name, add "(Cluster 1)", "(Cluster 2)", etc.
+    result = sorted(segments, key=lambda x: (x["_priority"], -(x["totalRevenue"])))
 
-    result = sorted(merged.values(), key=lambda x: (x["_priority"], -(x["totalRevenue"])))
-    for item in result:
-        item.pop("_priority", None)
+    name_counts = {}
+    for seg in result:
+        base_name = seg["name"]
+        name_counts[base_name] = name_counts.get(base_name, 0) + 1
+
+    seen_counts = {}
+    for seg in result:
+        base_name = seg["name"]
+        if name_counts[base_name] > 1:
+            num = seen_counts.get(base_name, 0) + 1
+            seen_counts[base_name] = num
+            seg["name"] = f"{base_name} (Cluster {num})"
+            seg["key"] = f"{seg['key']}_{num}"
+        seg.pop("_priority", None)
+
     return result
 
 
@@ -230,12 +218,14 @@ def _assign_cluster_labels(df: pd.DataFrame, has_recency: bool) -> dict:
         avg_recency = float(group["recencyDays"].mean()) if has_recency else None
         avg_frequency = float(group["frequency"].mean())
         avg_monetary = float(group["monetary"].mean())
+        median_monetary = float(group["monetary"].median())
         label_map[cluster_id] = _describe_cluster_from_rfm(
             avg_recency=avg_recency,
             avg_frequency=avg_frequency,
             avg_monetary=avg_monetary,
             overall_median_monetary=overall_median_monetary,
             has_recency=has_recency,
+            median_monetary=median_monetary,
         )
 
     return label_map
@@ -373,6 +363,7 @@ def run_customer_segmentation(customers: list, reference_date: str | None = None
     df["cluster"] = best_model.labels_
     label_map = _assign_cluster_labels(df, has_recency)
     segments = _build_segment_summary(df, label_map, has_recency)
+    actual_cluster_count = len(segments)
 
     used_names = ["recency" if c == "f_recency" else c.replace("f_", "") for c in feature_cols]
     score_text = f", silhouette={best_score:.3f}" if best_score is not None else ""
@@ -382,7 +373,7 @@ def run_customer_segmentation(customers: list, reference_date: str | None = None
         else ""
     )
     note_parts = [
-        f"Fitted K-Means (k={best_k}{score_text}, random_state=42) on your customer data using {', '.join(used_names)}{sample_text}."
+        f"Fitted K-Means (k={actual_cluster_count}{score_text}, random_state=42) on your customer data using {', '.join(used_names)}{sample_text}."
     ]
     if "frequency" not in used_names:
         note_parts.append(
@@ -404,7 +395,7 @@ def run_customer_segmentation(customers: list, reference_date: str | None = None
         "available": True,
         "method": "kmeans_rfm",
         "methodLabel": "K-Means RFM Clustering",
-        "clusterCount": best_k,
+        "clusterCount": actual_cluster_count,
         "silhouetteScore": round(best_score, 3) if best_score is not None else None,
         "silhouetteSampleSize": silhouette_sample_size if best_score is not None else None,
         "featuresUsed": used_names,

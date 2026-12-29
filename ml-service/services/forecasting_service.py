@@ -46,6 +46,40 @@ def _fill_missing_months(rows: list, value_keys: list) -> list:
     return filled
 
 
+def _trim_boundary_months(filled_rows: list) -> tuple:
+    """
+    Remove near-empty months from the beginning and end of the monthly series.
+    A month is near-empty when its orders are less than 20% of the median orders.
+    Middle months are never removed (missing middle months remain as zero gaps).
+    """
+    usable = list(filled_rows)
+    removed_leading = []
+    removed_trailing = []
+
+    if len(usable) < 4:
+        return usable, removed_leading, removed_trailing
+
+    positive_orders = [row["orders"] for row in usable if row["orders"] > 0]
+    if not positive_orders:
+        return usable, removed_leading, removed_trailing
+
+    median_orders = float(np.median(positive_orders))
+    if median_orders <= 0:
+        return usable, removed_leading, removed_trailing
+
+    threshold = median_orders * 0.2
+
+    # Remove near-empty months from the beginning only
+    while len(usable) > 0 and usable[0]["orders"] < threshold:
+        removed_leading.append(usable.pop(0))
+
+    # Remove near-empty months from the end only
+    while len(usable) > 0 and usable[-1]["orders"] < threshold:
+        removed_trailing.insert(0, usable.pop())
+
+    return usable, removed_leading, removed_trailing
+
+
 def _predict_wma(values: np.ndarray, horizon: int) -> np.ndarray:
     """Weighted moving average using strictly past observations (recent months weighted higher)."""
     history = list(values.astype(float))
@@ -437,27 +471,23 @@ def run_demand_forecast(
             "excludedBoundaryMonth": None,
         }
 
-    # Detect incomplete trailing partial month (< 20% of prior median orders)
-    excluded_boundary = None
-    usable = list(filled)
-    if len(usable) >= 4:
-        prior_orders = [row["orders"] for row in usable[:-1] if row["orders"] > 0]
-        if prior_orders:
-            median_orders = float(np.median(prior_orders))
-            last_orders = usable[-1]["orders"]
-            if median_orders > 0 and last_orders < median_orders * 0.2:
-                excluded_boundary = usable.pop()
+    # Remove near-empty months from both the beginning and end (< 20% of median orders).
+    # Months in the middle are never removed.
+    usable, removed_leading, removed_trailing = _trim_boundary_months(filled)
+    excluded_boundary = removed_trailing[-1] if removed_trailing else None
 
     if len(usable) < 3:
         return {
             "available": False,
-            "message": "Not enough complete monthly data points remain after excluding the incomplete latest month.",
+            "message": "Not enough complete monthly data points remain after excluding near-empty boundary months.",
             "horizon": horizon,
             "history": filled,
             "forecast": [],
             "productForecasts": [],
             "skippedProductsCount": len(product_histories or []),
             "excludedBoundaryMonth": excluded_boundary,
+            "excludedLeadingMonths": removed_leading,
+            "excludedTrailingMonths": removed_trailing,
         }
 
     month_keys = [row["monthKey"] for row in usable]
@@ -493,9 +523,24 @@ def run_demand_forecast(
     skipped_products = 0
     for prod in (product_histories or []):
         raw_hist = prod.get("history") or []
-        p_filled = _fill_missing_months(raw_hist, ["units", "revenue"])
-        if excluded_boundary and p_filled and p_filled[-1]["monthKey"] == excluded_boundary["monthKey"]:
-            p_filled = p_filled[:-1]
+        # Exclude any product rows after the store's last usable month
+        trimmed_hist = [
+            row for row in raw_hist
+            if row.get("monthKey") and _month_to_index(row["monthKey"]) <= last_idx
+        ]
+        p_filled = _fill_missing_months(trimmed_hist, ["units", "revenue"])
+
+        # Extend each product's monthly history up to the store's last usable month with zeros
+        if p_filled:
+            prod_last_idx = _month_to_index(p_filled[-1]["monthKey"])
+            for idx in range(prod_last_idx + 1, last_idx + 1):
+                mk = _index_to_month(idx)
+                p_filled.append({
+                    "monthKey": mk,
+                    "month": _format_month_label(mk),
+                    "units": 0.0,
+                    "revenue": 0.0,
+                })
 
         active_months = len([r for r in p_filled if float(r.get("units") or 0) > 0])
         if active_months < 4 or len(p_filled) < 4:
@@ -572,10 +617,15 @@ def run_demand_forecast(
     ]
     if revenue_result.get("baselineWarning"):
         notes.append(revenue_result["baselineWarning"])
-    if excluded_boundary:
+    if removed_leading:
+        leading_list = ", ".join(f"{m['month']} ({int(m['orders']):,} orders)" for m in removed_leading)
         notes.append(
-            f"Excluded incomplete trailing month ({excluded_boundary['month']}: {int(excluded_boundary['orders']):,} orders) "
-            "so it does not skew the forecast."
+            f"Excluded near-empty starting month(s): {leading_list}."
+        )
+    if removed_trailing:
+        trailing_list = ", ".join(f"{m['month']} ({int(m['orders']):,} orders)" for m in removed_trailing)
+        notes.append(
+            f"Excluded near-empty trailing month(s): {trailing_list}."
         )
     if skipped_products > 0:
         notes.append(
@@ -641,5 +691,7 @@ def run_demand_forecast(
         "productForecasts": product_forecasts[:15],
         "skippedProductsCount": skipped_products,
         "excludedBoundaryMonth": excluded_boundary,
+        "excludedLeadingMonths": removed_leading,
+        "excludedTrailingMonths": removed_trailing,
         "note": " ".join(notes),
     }

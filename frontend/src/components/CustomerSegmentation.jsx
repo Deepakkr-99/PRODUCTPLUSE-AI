@@ -18,21 +18,25 @@ const SEGMENT_COLORS = {
     lower_spend: "bg-sky-400/70"
 };
 
-const CustomerSegmentation = () => {
+const CustomerSegmentation = ({ cachedData = null, onDataLoaded }) => {
     const navigate = useNavigate();
-    const [data, setData] = useState(null);
-    const [loading, setLoading] = useState(true);
+    const [data, setData] = useState(cachedData);
+    const [loading, setLoading] = useState(!cachedData);
     const [error, setError] = useState("");
     const [mlOffline, setMlOffline] = useState(false);
 
-    const fetchSegments = useCallback(async () => {
+    const fetchSegments = useCallback(async (forceRefresh = false) => {
         try {
             setLoading(true);
             setError("");
             setMlOffline(false);
 
-            const response = await apiClient.get("/api/ml/segmentation");
+            const refreshParam = forceRefresh ? "?refresh=true" : "";
+            const response = await apiClient.get(`/api/ml/segmentation${refreshParam}`);
             setData(response.data);
+            if (onDataLoaded) {
+                onDataLoaded(response.data);
+            }
         } catch (err) {
             if (err.response?.status === 401) {
                 navigate("/login");
@@ -49,15 +53,18 @@ const CustomerSegmentation = () => {
         } finally {
             setLoading(false);
         }
-    }, [navigate]);
+    }, [navigate, onDataLoaded]);
 
     useEffect(() => {
+        // Reuse already-loaded segmentation data when switching menus
+        if (cachedData) return;
+
         const timer = setTimeout(() => {
-            fetchSegments();
+            fetchSegments(false);
         }, 0);
 
         return () => clearTimeout(timer);
-    }, [fetchSegments]);
+    }, [fetchSegments, cachedData]);
 
     const currency = data?.currency || null;
     const symbol = data?.currencySymbol || "";
@@ -76,7 +83,7 @@ const CustomerSegmentation = () => {
                 </div>
 
                 <button
-                    onClick={fetchSegments}
+                    onClick={() => fetchSegments(true)}
                     disabled={loading}
                     className="self-start sm:self-auto px-3.5 py-2 rounded-xl bg-surface hover:bg-surface-hover border border-line text-xs font-semibold text-ink-secondary hover:text-amber-400 transition disabled:opacity-50"
                 >
@@ -100,7 +107,7 @@ const CustomerSegmentation = () => {
                         {error}
                     </p>
                     <button
-                        onClick={fetchSegments}
+                        onClick={() => fetchSegments(true)}
                         className="mt-5 bg-amber-500 hover:bg-amber-400 text-charcoal px-5 py-2.5 rounded-xl text-sm font-bold transition"
                     >
                         Try Again

@@ -31,6 +31,18 @@ const Dashboard = () => {
     const [notice, setNotice] = useState("");
     const [noticeType, setNoticeType] = useState("warning");
 
+    // Simple frontend cache so switching dashboard menus keeps already-loaded ML results
+    const [segmentationCache, setSegmentationCache] = useState(null);
+    const [demandCache, setDemandCache] = useState({});
+    const [recommendationsCache, setRecommendationsCache] = useState(null);
+
+    const handleDemandLoaded = useCallback((horizon, result) => {
+        setDemandCache((prev) => ({
+            ...prev,
+            [horizon]: result
+        }));
+    }, []);
+
     const [analytics, setAnalytics] = useState({
         totalFiles: 0,
         totalRecords: 0,
@@ -635,13 +647,28 @@ const Dashboard = () => {
                 );
 
             case "Demand Forecasting":
-                return <DemandForecasting />;
+                return (
+                    <DemandForecasting
+                        cachedData={demandCache}
+                        onDataLoaded={handleDemandLoaded}
+                    />
+                );
 
             case "Customer Segmentation":
-                return <CustomerSegmentation />;
+                return (
+                    <CustomerSegmentation
+                        cachedData={segmentationCache}
+                        onDataLoaded={setSegmentationCache}
+                    />
+                );
 
             case "AI Recommendations":
-                return <AIRecommendations />;
+                return (
+                    <AIRecommendations
+                        cachedData={recommendationsCache}
+                        onDataLoaded={setRecommendationsCache}
+                    />
+                );
 
             default:
                 return null;

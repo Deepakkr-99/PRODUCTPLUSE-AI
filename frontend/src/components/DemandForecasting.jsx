@@ -3,23 +3,27 @@ import { useNavigate } from "react-router-dom";
 import apiClient from "../api/client";
 import { formatCompactCurrency, formatCount, formatCurrency } from "../utils/formatters";
 
-const DemandForecasting = () => {
+const DemandForecasting = ({ cachedData = {}, onDataLoaded }) => {
     const navigate = useNavigate();
     const [horizon, setHorizon] = useState(3);
-    const [data, setData] = useState(null);
-    const [loading, setLoading] = useState(true);
+    const [data, setData] = useState(cachedData[3] || null);
+    const [loading, setLoading] = useState(!cachedData[3]);
     const [error, setError] = useState("");
     const [mlOffline, setMlOffline] = useState(false);
     const [showInfo, setShowInfo] = useState(false);
 
-    const fetchForecast = useCallback(async (selectedHorizon) => {
+    const fetchForecast = useCallback(async (selectedHorizon, forceRefresh = false) => {
         try {
             setLoading(true);
             setError("");
             setMlOffline(false);
 
-            const response = await apiClient.get(`/api/ml/demand?horizon=${selectedHorizon}`);
+            const refreshParam = forceRefresh ? "&refresh=true" : "";
+            const response = await apiClient.get(`/api/ml/demand?horizon=${selectedHorizon}${refreshParam}`);
             setData(response.data);
+            if (onDataLoaded) {
+                onDataLoaded(selectedHorizon, response.data);
+            }
         } catch (err) {
             if (err.response?.status === 401) {
                 navigate("/login");
@@ -36,15 +40,33 @@ const DemandForecasting = () => {
         } finally {
             setLoading(false);
         }
-    }, [navigate]);
+    }, [navigate, onDataLoaded]);
 
     useEffect(() => {
+        // Reuse already-loaded forecast data when switching menus or back to a loaded horizon
+        if (cachedData[horizon]) {
+            return;
+        }
+
         const timer = setTimeout(() => {
-            fetchForecast(horizon);
+            fetchForecast(horizon, false);
         }, 0);
 
         return () => clearTimeout(timer);
-    }, [fetchForecast, horizon]);
+    }, [fetchForecast, horizon, cachedData]);
+
+    const handleHorizonChange = (nextHorizon) => {
+        setHorizon(nextHorizon);
+        setError("");
+        setMlOffline(false);
+        if (cachedData[nextHorizon]) {
+            setData(cachedData[nextHorizon]);
+            setLoading(false);
+        } else {
+            setData(null);
+            setLoading(true);
+        }
+    };
 
     const currency = data?.currency || null;
     const symbol = data?.currencySymbol || "";
@@ -86,7 +108,7 @@ const DemandForecasting = () => {
                 <div className="flex items-center gap-2">
                     <select
                         value={horizon}
-                        onChange={(e) => setHorizon(Number(e.target.value))}
+                        onChange={(e) => handleHorizonChange(Number(e.target.value))}
                         className="bg-surface border border-line rounded-xl px-3 py-2 text-xs font-medium text-ink outline-none focus:border-amber-400"
                     >
                         <option value={1}>Next 1 Month</option>
@@ -95,7 +117,7 @@ const DemandForecasting = () => {
                     </select>
 
                     <button
-                        onClick={() => fetchForecast(horizon)}
+                        onClick={() => fetchForecast(horizon, true)}
                         disabled={loading}
                         className="px-3.5 py-2 rounded-xl bg-surface hover:bg-surface-hover border border-line text-xs font-semibold text-ink-secondary hover:text-amber-400 transition disabled:opacity-50"
                     >
@@ -120,7 +142,7 @@ const DemandForecasting = () => {
                         {error}
                     </p>
                     <button
-                        onClick={() => fetchForecast(horizon)}
+                        onClick={() => fetchForecast(horizon, true)}
                         className="mt-5 bg-amber-500 hover:bg-amber-400 text-charcoal px-5 py-2.5 rounded-xl text-sm font-bold transition"
                     >
                         Try Again
@@ -171,7 +193,7 @@ const DemandForecasting = () => {
 
                         <div className="bg-card border border-line rounded-2xl p-5">
                             <p className="text-xs uppercase tracking-wider text-ink-muted font-semibold">
-                                Forecast Accuracy
+                                Forecast Error (WAPE, lower is better)
                             </p>
                             <p className="text-2xl font-bold text-ink mt-3">
                                 {data.metrics?.revenueWape != null ? `${data.metrics.revenueWape}%` : "—"}

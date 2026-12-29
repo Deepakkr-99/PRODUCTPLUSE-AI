@@ -9,7 +9,12 @@ if ML_ROOT not in sys.path:
 
 from services.forecasting_service import run_demand_forecast
 from services.recommendation_service import run_product_recommendations
-from services.segmentation_service import run_customer_segmentation
+from services.segmentation_service import (
+    _assign_cluster_labels,
+    _build_segment_summary,
+    run_customer_segmentation,
+)
+import pandas as pd
 
 
 def _make_monthly_history(months: int, start_year: int = 2023):
@@ -90,6 +95,113 @@ class TestForecastingService(unittest.TestCase):
         self.assertTrue(result["worseThanBaseline"])
         self.assertTrue(result["baselineWarning"])
         self.assertNotEqual(result["confidence"], "Good")
+
+    def test_trims_near_empty_leading_and_trailing_months_only(self):
+        # Real-world seller: 2 soft-launch months at start + 6 normal months + 2 partial trailing months
+        rows = [
+            {"monthKey": "2024-01", "revenue": 200.0, "orders": 2.0, "units": 3.0},
+            {"monthKey": "2024-02", "revenue": 500.0, "orders": 5.0, "units": 7.0},
+            {"monthKey": "2024-03", "revenue": 10000.0, "orders": 100.0, "units": 180.0},
+            {"monthKey": "2024-04", "revenue": 11000.0, "orders": 110.0, "units": 190.0},
+            {"monthKey": "2024-05", "revenue": 12000.0, "orders": 120.0, "units": 210.0},
+            {"monthKey": "2024-06", "revenue": 10500.0, "orders": 105.0, "units": 185.0},
+            {"monthKey": "2024-07", "revenue": 11500.0, "orders": 115.0, "units": 200.0},
+            {"monthKey": "2024-08", "revenue": 10000.0, "orders": 100.0, "units": 175.0},
+            {"monthKey": "2024-09", "revenue": 400.0, "orders": 4.0, "units": 6.0},
+            {"monthKey": "2024-10", "revenue": 100.0, "orders": 1.0, "units": 1.0},
+        ]
+        result = run_demand_forecast(rows, horizon=2)
+
+        self.assertTrue(result["available"])
+        self.assertEqual(result["monthsAnalyzed"], 6)
+        self.assertEqual(result["history"][0]["monthKey"], "2024-03")
+        self.assertEqual(result["lastActualMonthKey"], "2024-08")
+        self.assertEqual([m["monthKey"] for m in result["excludedLeadingMonths"]], ["2024-01", "2024-02"])
+        self.assertEqual([m["monthKey"] for m in result["excludedTrailingMonths"]], ["2024-09", "2024-10"])
+
+    def test_keeps_missing_and_near_empty_middle_months_as_gaps(self):
+        # Real-world seller: store closed/out-of-stock in Apr (missing) and had tiny sales in May (5 orders)
+        rows = [
+            {"monthKey": "2024-01", "revenue": 10000.0, "orders": 100.0, "units": 180.0},
+            {"monthKey": "2024-02", "revenue": 11000.0, "orders": 110.0, "units": 195.0},
+            {"monthKey": "2024-03", "revenue": 10500.0, "orders": 105.0, "units": 190.0},
+            # 2024-04 is completely missing -> must be zero-filled and kept
+            {"monthKey": "2024-05", "revenue": 500.0, "orders": 5.0, "units": 8.0},
+            {"monthKey": "2024-06", "revenue": 12000.0, "orders": 120.0, "units": 210.0},
+            {"monthKey": "2024-07", "revenue": 11500.0, "orders": 115.0, "units": 205.0},
+            {"monthKey": "2024-08", "revenue": 10000.0, "orders": 100.0, "units": 180.0},
+        ]
+        result = run_demand_forecast(rows, horizon=2)
+
+        self.assertTrue(result["available"])
+        self.assertEqual(result["monthsAnalyzed"], 8)
+        self.assertEqual(result["excludedLeadingMonths"], [])
+        self.assertEqual(result["excludedTrailingMonths"], [])
+        by_month = {row["monthKey"]: row for row in result["history"]}
+        self.assertIn("2024-04", by_month)
+        self.assertEqual(by_month["2024-04"]["orders"], 0.0)
+        self.assertEqual(by_month["2024-05"]["orders"], 5.0)
+
+    def test_discontinued_product_history_extended_with_zeros_to_store_last_month(self):
+        # Store sells steadily for all 12 months of 2024
+        store_rows = _make_monthly_history(12, start_year=2024)
+        expected_store_revenue = sum(r["revenue"] for r in store_rows)
+        expected_store_orders = sum(r["orders"] for r in store_rows)
+
+        # Product stopped selling after Apr 2024 (only 4 active months)
+        discontinued_product = {
+            "productId": "SKU_OLD",
+            "productName": "Old Seasonal Jacket",
+            "history": [
+                {"monthKey": "2024-01", "units": 10.0, "revenue": 1000.0},
+                {"monthKey": "2024-02", "units": 10.0, "revenue": 1000.0},
+                {"monthKey": "2024-03", "units": 10.0, "revenue": 1000.0},
+                {"monthKey": "2024-04", "units": 10.0, "revenue": 1000.0},
+            ],
+        }
+        result = run_demand_forecast(store_rows, product_histories=[discontinued_product], horizon=2)
+
+        self.assertTrue(result["available"])
+        # Store overall monthly totals must remain completely unchanged
+        self.assertEqual(sum(r["revenue"] for r in result["history"]), expected_store_revenue)
+        self.assertEqual(sum(r["orders"] for r in result["history"]), expected_store_orders)
+
+        self.assertEqual(len(result["productForecasts"]), 1)
+        prod = result["productForecasts"][0]
+        self.assertEqual(prod["productId"], "SKU_OLD")
+        self.assertEqual(prod["activeMonths"], 4)
+        self.assertEqual(prod["spanMonths"], 12)
+        # Last 3 months (Oct-Dec 2024) were zero-filled, so recent average must be 0.0
+        self.assertEqual(prod["recentMonthlyAvg"], 0.0)
+
+    def test_product_rows_after_trimmed_trailing_month_are_excluded(self):
+        # Store has 8 complete months + 2 tiny trailing months (trimmed)
+        store_rows = [
+            {"monthKey": f"2024-{m:02d}", "revenue": 10000.0, "orders": 100.0, "units": 150.0}
+            for m in range(1, 9)
+        ] + [
+            {"monthKey": "2024-09", "revenue": 200.0, "orders": 2.0, "units": 2.0},
+            {"monthKey": "2024-10", "revenue": 100.0, "orders": 1.0, "units": 1.0},
+        ]
+        product = {
+            "productId": "SKU_LIVE",
+            "productName": "Everyday Mug",
+            "history": [
+                {"monthKey": f"2024-{m:02d}", "units": 15.0, "revenue": 450.0}
+                for m in range(1, 7)
+            ] + [
+                # Missing Jul & Aug, then 1 unit in excluded Sep & Oct
+                {"monthKey": "2024-09", "units": 1.0, "revenue": 30.0},
+                {"monthKey": "2024-10", "units": 1.0, "revenue": 30.0},
+            ],
+        }
+        result = run_demand_forecast(store_rows, product_histories=[product], horizon=2)
+
+        self.assertEqual(result["lastActualMonthKey"], "2024-08")
+        prod = result["productForecasts"][0]
+        # Only Jan-Jun active before Aug cutoff; Jul & Aug zero-filled; Sep & Oct excluded
+        self.assertEqual(prod["activeMonths"], 6)
+        self.assertEqual(prod["spanMonths"], 8)
 
 
 class TestRecommendationService(unittest.TestCase):
@@ -173,6 +285,72 @@ class TestSegmentationService(unittest.TestCase):
             self.assertIn("Inactive", seg["name"])
             self.assertNotIn("active steady", seg["description"].lower())
             self.assertNotIn("recent,", seg["description"].lower())
+
+    def test_high_spend_check_uses_cluster_median_not_mean(self):
+        # Cluster 0: 11 normal low-spend buyers (~50) + 1 extreme whale outlier (50,000)
+        #   mean = ~4,212.5 (would wrongly look "High-Value" if using mean)
+        #   median = 50.0 (below threshold)
+        # Cluster 1: 10 genuine high-spend buyers (~400)
+        #   overall median = (50 + 400) / 2 = 225 -> threshold = 225 * 1.25 = 281.25
+        rows = []
+        for i in range(11):
+            rows.append({"customerId": f"low_{i}", "recencyDays": 30, "frequency": 1, "monetary": 50.0, "cluster": 0})
+        rows.append({"customerId": "whale", "recencyDays": 30, "frequency": 1, "monetary": 50000.0, "cluster": 0})
+        for i in range(10):
+            rows.append({"customerId": f"high_{i}", "recencyDays": 30, "frequency": 1, "monetary": 400.0, "cluster": 1})
+
+        df = pd.DataFrame(rows)
+        label_map = _assign_cluster_labels(df, has_recency=True)
+        segments = _build_segment_summary(df, label_map, has_recency=True)
+
+        low_seg = [s for s in segments if s["medianMonetary"] == 50.0][0]
+        high_seg = [s for s in segments if s["medianMonetary"] == 400.0][0]
+
+        self.assertGreater(low_seg["avgMonetary"], 4000.0)
+        self.assertNotIn("High-Value", low_seg["name"])
+        self.assertIn("High-Value", high_seg["name"])
+
+    def test_duplicate_label_clusters_are_not_merged_and_get_distinct_names(self):
+        # Two distinct inactive low-spend clusters (both >365 days recency, different frequency/spend)
+        rows = []
+        for i in range(10):
+            rows.append({"customerId": f"old_a_{i}", "recencyDays": 400, "frequency": 1, "monetary": 60.0, "cluster": 0})
+        for i in range(10):
+            rows.append({"customerId": f"old_b_{i}", "recencyDays": 500, "frequency": 2, "monetary": 80.0, "cluster": 1})
+        for i in range(10):
+            rows.append({"customerId": f"vip_{i}", "recencyDays": 20, "frequency": 4, "monetary": 500.0, "cluster": 2})
+
+        df = pd.DataFrame(rows)
+        label_map = _assign_cluster_labels(df, has_recency=True)
+        segments = _build_segment_summary(df, label_map, has_recency=True)
+
+        # Must keep all 3 clusters separate (never merged down to 2)
+        self.assertEqual(len(segments), 3)
+        self.assertEqual(sum(s["count"] for s in segments), 30)
+
+        names = [s["name"] for s in segments]
+        keys = [s["key"] for s in segments]
+        self.assertEqual(len(set(names)), 3)
+        self.assertEqual(len(set(keys)), 3)
+        self.assertIn("Inactive (Cluster 1)", names)
+        self.assertIn("Inactive (Cluster 2)", names)
+
+    def test_cluster_count_always_matches_returned_segments(self):
+        customers = []
+        for i in range(20):
+            customers.append({"customerId": f"a_{i}", "recencyDays": 400 + i, "frequency": 1, "monetary": 50.0 + i})
+        for i in range(20):
+            customers.append({"customerId": f"b_{i}", "recencyDays": 450 + i, "frequency": 3, "monetary": 70.0 + i})
+        for i in range(20):
+            customers.append({"customerId": f"c_{i}", "recencyDays": 15 + (i % 10), "frequency": 5, "monetary": 600.0 + i * 5})
+
+        result = run_customer_segmentation(customers, reference_date="2026-01-01")
+        self.assertTrue(result["available"])
+        self.assertEqual(result["clusterCount"], len(result["segments"]))
+        self.assertEqual(sum(s["count"] for s in result["segments"]), 60)
+        # All returned segment names and keys must be unique
+        self.assertEqual(len(set(s["name"] for s in result["segments"])), len(result["segments"]))
+        self.assertEqual(len(set(s["key"] for s in result["segments"])), len(result["segments"]))
 
 
 if __name__ == "__main__":

@@ -16,20 +16,63 @@ const {
     getIsCanceledExpr
 } = require("../utils/dataHelpers");
 
+// Simple in-memory cache kept separate for each logged-in user
+// Key format: "<userId>:<moduleName>" (example: "123:demand:3")
+const mlCache = new Map();
+
+// Simple helper to measure and log how long a MongoDB query or ML call takes
+const logTime = async (label, task) => {
+    const start = Date.now();
+    try {
+        return await task();
+    } finally {
+        const elapsed = Date.now() - start;
+        console.log(`[ML Timing] ${label}: ${elapsed} ms`);
+    }
+};
+
+const getCachedResult = (cacheKey) => {
+    if (mlCache.has(cacheKey)) {
+        return mlCache.get(cacheKey);
+    }
+    return null;
+};
+
+const setCachedResult = (cacheKey, data) => {
+    mlCache.set(cacheKey, data);
+};
+
+// Clear all cached ML results for one specific user
+const clearUserMlCache = (owner) => {
+    if (!owner) return;
+    const prefix = `${String(owner)}:`;
+    for (const key of mlCache.keys()) {
+        if (key.startsWith(prefix)) {
+            mlCache.delete(key);
+        }
+    }
+    console.log(`[ML Cache] Cleared cache for user ${String(owner)}`);
+};
+
 // Load seller's non-empty imports with stored record counts and detected dataset types
-const getSellerImports = async (owner) => {
-    const rawImports = await importModel
-        .find({ owner })
-        .select("fileName totalRecords headers detectedType detectedCurrency createdAt")
-        .sort({ createdAt: -1 })
-        .lean();
+const getSellerImports = async (owner, logPrefix = "ml") => {
+    const [rawImports, counts] = await Promise.all([
+        logTime(`${logPrefix}.findImports`, () =>
+            importModel
+                .find({ owner })
+                .select("fileName totalRecords headers detectedType detectedCurrency createdAt")
+                .sort({ createdAt: -1 })
+                .lean()
+        ),
+        logTime(`${logPrefix}.countRecords`, () =>
+            importRecordModel.aggregate([
+                { $match: { owner } },
+                { $group: { _id: "$importId", count: { $sum: 1 } } }
+            ])
+        )
+    ]);
 
     if (rawImports.length === 0) return [];
-
-    const counts = await importRecordModel.aggregate([
-        { $match: { owner } },
-        { $group: { _id: "$importId", count: { $sum: 1 } } }
-    ]);
 
     const countMap = new Map();
     counts.forEach((item) => countMap.set(String(item._id), item.count));
@@ -78,15 +121,17 @@ const selectRevenueFile = (imports) => {
 };
 
 // Resolve currency reliably for a revenue file (returns null when ambiguous/absent)
-const resolveCurrency = async (owner, file) => {
+const resolveCurrency = async (owner, file, logPrefix = "ml") => {
     if (!file) return null;
     if (file.detectedCurrency) return file.detectedCurrency;
 
-    const sampleDocs = await importRecordModel
-        .find({ owner, importId: file._id })
-        .select("data")
-        .limit(200)
-        .lean();
+    const sampleDocs = await logTime(`${logPrefix}.resolveCurrency`, () =>
+        importRecordModel
+            .find({ owner, importId: file._id })
+            .select("data")
+            .limit(200)
+            .lean()
+    );
 
     return detectCurrencyFromSample(
         file.headers,
@@ -95,7 +140,7 @@ const resolveCurrency = async (owner, file) => {
 };
 
 // Build a deduplicated productId -> { name, category } lookup from seller's catalog or sales CSV
-const loadProductCatalogMap = async (owner, imports, preferredFileId = null) => {
+const loadProductCatalogMap = async (owner, imports, preferredFileId = null, logPrefix = "ml") => {
     const catalogFiles = imports.filter(
         (f) => f.detectedType === "products" || (
             findHeader(f.headers, HEADER_ALIASES.productId) &&
@@ -126,26 +171,28 @@ const loadProductCatalogMap = async (owner, imports, preferredFileId = null) => 
     if (!idCol || (!nameCol && !catCol)) return lookup;
 
     // Group by productId BEFORE limiting so all unique products across large sales CSVs (200k+ rows) are included
-    const rows = await importRecordModel.aggregate([
-        { $match: { owner, importId: catalog._id } },
-        {
-            $project: {
-                _id: 0,
-                productId: getTrimmedString(idCol),
-                productName: nameCol ? getTrimmedString(nameCol) : { $literal: "" },
-                category: catCol ? getTrimmedString(catCol) : { $literal: "" }
-            }
-        },
-        { $match: { productId: { $ne: "" } } },
-        {
-            $group: {
-                _id: "$productId",
-                productName: { $max: "$productName" },
-                category: { $max: "$category" }
-            }
-        },
-        { $limit: 50000 }
-    ]).allowDiskUse(true);
+    const rows = await logTime(`${logPrefix}.loadProductCatalogMap`, () =>
+        importRecordModel.aggregate([
+            { $match: { owner, importId: catalog._id } },
+            {
+                $project: {
+                    _id: 0,
+                    productId: getTrimmedString(idCol),
+                    productName: nameCol ? getTrimmedString(nameCol) : { $literal: "" },
+                    category: catCol ? getTrimmedString(catCol) : { $literal: "" }
+                }
+            },
+            { $match: { productId: { $ne: "" } } },
+            {
+                $group: {
+                    _id: "$productId",
+                    productName: { $max: "$productName" },
+                    category: { $max: "$category" }
+                }
+            },
+            { $limit: 50000 }
+        ]).allowDiskUse(true)
+    );
 
     rows.forEach((row) => {
         lookup.set(row._id, {
@@ -184,7 +231,19 @@ const handleMlError = (res, error, moduleLabel) => {
 const segmentation = async (req, res) => {
     try {
         const owner = req.user._id;
-        const imports = await getSellerImports(owner);
+        const forceRefresh = req.query?.refresh === "true";
+        const cacheKey = `${String(owner)}:segmentation`;
+
+        if (!forceRefresh) {
+            const cached = getCachedResult(cacheKey);
+            if (cached) {
+                console.log(`[ML Cache] HIT ${cacheKey}`);
+                return res.json(cached);
+            }
+        }
+        console.log(`[ML Cache] ${forceRefresh ? "BYPASS" : "MISS"} ${cacheKey}`);
+
+        const imports = await getSellerImports(owner, "segmentation");
 
         if (imports.length === 0) {
             return res.json({
@@ -246,74 +305,121 @@ const segmentation = async (req, res) => {
             revChoice.file._id.toString() !== base.file._id.toString();
 
         const currencyFile = useSeparateRev ? revChoice.file : base.amountCol ? base.file : null;
-        const currency = await resolveCurrency(owner, currencyFile);
+        const mCustCol = !base.uniqueCustCol && customerMaster
+            ? findHeader(customerMaster.headers, HEADER_ALIASES.customerId)
+            : null;
+        const mUniqueCol = !base.uniqueCustCol && customerMaster
+            ? findHeader(customerMaster.headers, HEADER_ALIASES.uniqueCustomer)
+            : null;
 
-        // 1. Aggregate orders (customerId, orderId, dates, revenue if in base file), excluding excluded statuses
-        const orderDocs = await importRecordModel.aggregate([
-            { $match: { owner, importId: base.file._id } },
-            {
-                $project: {
-                    _id: 0,
-                    orderId: getTrimmedString(base.orderCol),
-                    customerId: getTrimmedString(base.uniqueCustCol || base.custCol),
-                    rawCustJoin: base.custCol ? getTrimmedString(base.custCol) : { $literal: "" },
-                    dateStr: base.dateCol ? getTrimmedString(base.dateCol) : { $literal: "" },
-                    isCanceled: getIsCanceledExpr(base.statusCol),
-                    amount: !useSeparateRev && base.amountCol ? getNumericField(base.amountCol) : { $literal: 0 }
-                }
-            },
-            {
-                $match: {
-                    orderId: { $ne: "" },
-                    customerId: { $ne: "" },
-                    isCanceled: false
-                }
-            },
-            {
-                $group: {
-                    _id: "$orderId",
-                    customerId: { $first: "$customerId" },
-                    rawCustJoin: { $first: "$rawCustJoin" },
-                    dates: { $addToSet: "$dateStr" },
-                    revenue: { $sum: { $ifNull: ["$amount", 0] } }
-                }
-            }
-        ]).allowDiskUse(true);
+        // Run independent MongoDB queries at the same time using Promise.all()
+        const [currency, orderDocs, exclAgg, masterRows, revRows] = await Promise.all([
+            resolveCurrency(owner, currencyFile, "segmentation"),
+            logTime("segmentation.orderDocs", () =>
+                importRecordModel.aggregate([
+                    { $match: { owner, importId: base.file._id } },
+                    {
+                        $project: {
+                            _id: 0,
+                            orderId: getTrimmedString(base.orderCol),
+                            customerId: getTrimmedString(base.uniqueCustCol || base.custCol),
+                            rawCustJoin: base.custCol ? getTrimmedString(base.custCol) : { $literal: "" },
+                            dateStr: base.dateCol ? getTrimmedString(base.dateCol) : { $literal: "" },
+                            isCanceled: getIsCanceledExpr(base.statusCol),
+                            amount: !useSeparateRev && base.amountCol ? getNumericField(base.amountCol) : { $literal: 0 }
+                        }
+                    },
+                    {
+                        $match: {
+                            orderId: { $ne: "" },
+                            customerId: { $ne: "" },
+                            isCanceled: false
+                        }
+                    },
+                    {
+                        $group: {
+                            _id: "$orderId",
+                            customerId: { $first: "$customerId" },
+                            rawCustJoin: { $first: "$rawCustJoin" },
+                            dates: { $addToSet: "$dateStr" },
+                            revenue: { $sum: { $ifNull: ["$amount", 0] } }
+                        }
+                    }
+                ]).allowDiskUse(true)
+            ),
+            base.statusCol
+                ? logTime("segmentation.excludedOrders", () =>
+                    importRecordModel.aggregate([
+                        { $match: { owner, importId: base.file._id } },
+                        {
+                            $project: {
+                                _id: 0,
+                                orderId: getTrimmedString(base.orderCol),
+                                statusNorm: getNormalizedStatusExpr(base.statusCol),
+                                isCanceled: getIsCanceledExpr(base.statusCol)
+                            }
+                        },
+                        { $match: { orderId: { $ne: "" }, isCanceled: true } },
+                        {
+                            $group: {
+                                _id: "$orderId",
+                                excludedStatus: { $max: "$statusNorm" }
+                            }
+                        },
+                        {
+                            $group: {
+                                _id: null,
+                                ordersCount: { $sum: 1 },
+                                statusesFound: { $addToSet: "$excludedStatus" }
+                            }
+                        }
+                    ]).allowDiskUse(true)
+                )
+                : Promise.resolve([]),
+            !base.uniqueCustCol && customerMaster
+                ? logTime("segmentation.customerMaster", () =>
+                    importRecordModel.aggregate([
+                        { $match: { owner, importId: customerMaster._id } },
+                        {
+                            $project: {
+                                _id: 0,
+                                custId: getTrimmedString(mCustCol),
+                                uniqueId: getTrimmedString(mUniqueCol)
+                            }
+                        },
+                        { $match: { custId: { $ne: "" }, uniqueId: { $ne: "" } } }
+                    ]).allowDiskUse(true)
+                )
+                : Promise.resolve([]),
+            useSeparateRev
+                ? logTime("segmentation.separateRevenue", () =>
+                    importRecordModel.aggregate([
+                        { $match: { owner, importId: revChoice.file._id } },
+                        {
+                            $project: {
+                                _id: 0,
+                                orderId: getTrimmedString(revChoice.orderCol),
+                                amount: getNumericField(revChoice.amountCol)
+                            }
+                        },
+                        { $match: { orderId: { $ne: "" }, amount: { $ne: null } } },
+                        {
+                            $group: {
+                                _id: "$orderId",
+                                total: { $sum: "$amount" }
+                            }
+                        }
+                    ]).allowDiskUse(true)
+                )
+                : Promise.resolve([])
+        ]);
 
         // Count unique excluded orders and exact excluded statuses for transparent reporting
         let excludedOrdersCount = 0;
         let excludedStatusesLabel = "";
-        if (base.statusCol) {
-            const exclAgg = await importRecordModel.aggregate([
-                { $match: { owner, importId: base.file._id } },
-                {
-                    $project: {
-                        _id: 0,
-                        orderId: getTrimmedString(base.orderCol),
-                        statusNorm: getNormalizedStatusExpr(base.statusCol),
-                        isCanceled: getIsCanceledExpr(base.statusCol)
-                    }
-                },
-                { $match: { orderId: { $ne: "" }, isCanceled: true } },
-                {
-                    $group: {
-                        _id: "$orderId",
-                        excludedStatus: { $max: "$statusNorm" }
-                    }
-                },
-                {
-                    $group: {
-                        _id: null,
-                        ordersCount: { $sum: 1 },
-                        statusesFound: { $addToSet: "$excludedStatus" }
-                    }
-                }
-            ]).allowDiskUse(true);
-
-            if (exclAgg.length > 0) {
-                excludedOrdersCount = exclAgg[0].ordersCount || 0;
-                excludedStatusesLabel = formatExcludedStatusesLabel(exclAgg[0].statusesFound || []);
-            }
+        if (exclAgg.length > 0) {
+            excludedOrdersCount = exclAgg[0].ordersCount || 0;
+            excludedStatusesLabel = formatExcludedStatusesLabel(exclAgg[0].statusesFound || []);
         }
 
         if (orderDocs.length === 0) {
@@ -329,48 +435,11 @@ const segmentation = async (req, res) => {
 
         // 2. If base file lacks customer_unique_id, map customer_id -> customer_unique_id from master file
         const uniqueMap = new Map();
-        if (!base.uniqueCustCol && customerMaster) {
-            const mCustCol = findHeader(customerMaster.headers, HEADER_ALIASES.customerId);
-            const mUniqueCol = findHeader(customerMaster.headers, HEADER_ALIASES.uniqueCustomer);
-
-            const masterRows = await importRecordModel.aggregate([
-                { $match: { owner, importId: customerMaster._id } },
-                {
-                    $project: {
-                        _id: 0,
-                        custId: getTrimmedString(mCustCol),
-                        uniqueId: getTrimmedString(mUniqueCol)
-                    }
-                },
-                { $match: { custId: { $ne: "" }, uniqueId: { $ne: "" } } }
-            ]).allowDiskUse(true);
-
-            masterRows.forEach((row) => uniqueMap.set(row.custId, row.uniqueId));
-        }
+        masterRows.forEach((row) => uniqueMap.set(row.custId, row.uniqueId));
 
         // 3. If revenue lives in a separate file (e.g. order_items), SUM revenue per order_id in MongoDB
         const orderRevMap = new Map();
-        if (useSeparateRev) {
-            const revRows = await importRecordModel.aggregate([
-                { $match: { owner, importId: revChoice.file._id } },
-                {
-                    $project: {
-                        _id: 0,
-                        orderId: getTrimmedString(revChoice.orderCol),
-                        amount: getNumericField(revChoice.amountCol)
-                    }
-                },
-                { $match: { orderId: { $ne: "" }, amount: { $ne: null } } },
-                {
-                    $group: {
-                        _id: "$orderId",
-                        total: { $sum: "$amount" }
-                    }
-                }
-            ]).allowDiskUse(true);
-
-            revRows.forEach((row) => orderRevMap.set(row._id, Number(row.total) || 0));
-        }
+        revRows.forEach((row) => orderRevMap.set(row._id, Number(row.total) || 0));
 
         // 4. Roll up compact RFM table per real customer
         const customerMap = new Map();
@@ -436,12 +505,14 @@ const segmentation = async (req, res) => {
         }
 
         // 5. Run dynamic RFM K-Means in FastAPI on this seller's own data
-        const mlResult = await mlService.predictSegmentation({
-            customers: customersPayload,
-            referenceDate: referenceDate
-        });
+        const mlResult = await logTime("segmentation.mlService", () =>
+            mlService.predictSegmentation({
+                customers: customersPayload,
+                referenceDate: referenceDate
+            })
+        );
 
-        return res.json({
+        const responseData = {
             ...mlResult,
             eligibleOrdersCount: orderDocs.length,
             excludedOrdersCount,
@@ -454,7 +525,10 @@ const segmentation = async (req, res) => {
                 : uniqueMap.size > 0
                     ? `${findHeader(customerMaster.headers, HEADER_ALIASES.uniqueCustomer)} (joined from ${customerMaster.fileName})`
                     : base.custCol
-        });
+        };
+
+        setCachedResult(cacheKey, responseData);
+        return res.json(responseData);
     } catch (error) {
         return handleMlError(res, error, "Customer Segmentation");
     }
@@ -464,10 +538,21 @@ const segmentation = async (req, res) => {
 const demand = async (req, res) => {
     try {
         const owner = req.user._id;
-        const rawHorizon = Number(req.query.horizon);
+        const rawHorizon = Number(req.query?.horizon);
         const horizon = Number.isInteger(rawHorizon) && rawHorizon >= 1 && rawHorizon <= 3 ? rawHorizon : 3;
+        const forceRefresh = req.query?.refresh === "true";
+        const cacheKey = `${String(owner)}:demand:${horizon}`;
 
-        const imports = await getSellerImports(owner);
+        if (!forceRefresh) {
+            const cached = getCachedResult(cacheKey);
+            if (cached) {
+                console.log(`[ML Cache] HIT ${cacheKey}`);
+                return res.json(cached);
+            }
+        }
+        console.log(`[ML Cache] ${forceRefresh ? "BYPASS" : "MISS"} ${cacheKey}`);
+
+        const imports = await getSellerImports(owner, "demand");
         if (imports.length === 0) {
             return res.json({
                 available: false,
@@ -501,8 +586,6 @@ const demand = async (req, res) => {
         const qtyCol = findHeader(salesCandidate.headers, HEADER_ALIASES.quantity);
         const directDateCol = findHeader(salesCandidate.headers, HEADER_ALIASES.date);
         const directStatusCol = findHeader(salesCandidate.headers, HEADER_ALIASES.status);
-
-        const currency = await resolveCurrency(owner, salesCandidate);
 
         // Locate date file if sales/order_items file has no date column
         let dateFile = null;
@@ -540,93 +623,105 @@ const demand = async (req, res) => {
         let excludedOrdersCount = 0;
         let excludedStatusesLabel = "";
 
-        if (!directDateCol && dateFile) {
-            const orderRows = await importRecordModel.aggregate([
-                { $match: { owner, importId: dateFile.file._id } },
-                {
-                    $project: {
-                        _id: 0,
-                        orderId: getTrimmedString(dateFile.orderCol),
-                        datePrefix: { $substrCP: [getTrimmedString(dateFile.dateCol), 0, 10] },
-                        statusNorm: getNormalizedStatusExpr(dateFile.statusCol),
-                        isCanceled: getIsCanceledExpr(dateFile.statusCol)
-                    }
-                },
-                { $match: { orderId: { $ne: "" } } }
-            ]).allowDiskUse(true);
-
-            const excludedStatusesSet = new Set();
-            orderRows.forEach((row) => {
-                if (row.isCanceled) {
-                    canceledOrderSet.add(row.orderId);
-                    if (row.statusNorm) excludedStatusesSet.add(row.statusNorm);
-                    return;
-                }
-                const mk = getMonthKey(row.datePrefix);
-                if (mk) orderMonthMap.set(row.orderId, mk);
-            });
-            excludedOrdersCount = canceledOrderSet.size;
-            excludedStatusesLabel = formatExcludedStatusesLabel(Array.from(excludedStatusesSet));
-        } else if (directStatusCol && orderCol) {
-            const exclAgg = await importRecordModel.aggregate([
-                { $match: { owner, importId: salesCandidate._id } },
-                {
-                    $project: {
-                        _id: 0,
-                        orderId: getTrimmedString(orderCol),
-                        statusNorm: getNormalizedStatusExpr(directStatusCol),
-                        isCanceled: getIsCanceledExpr(directStatusCol)
-                    }
-                },
-                { $match: { orderId: { $ne: "" }, isCanceled: true } },
-                {
-                    $group: {
-                        _id: "$orderId",
-                        excludedStatus: { $max: "$statusNorm" }
-                    }
-                },
-                {
-                    $group: {
-                        _id: null,
-                        ordersCount: { $sum: 1 },
-                        statusesFound: { $addToSet: "$excludedStatus" }
-                    }
-                }
-            ]).allowDiskUse(true);
-
-            if (exclAgg.length > 0) {
-                excludedOrdersCount = exclAgg[0].ordersCount || 0;
-                excludedStatusesLabel = formatExcludedStatusesLabel(exclAgg[0].statusesFound || []);
-            }
-        }
-
         // Aggregate store monthly totals AND per-product monthly units in MongoDB
         const monthlyMap = new Map();
         const productMonthlyMap = new Map();
         const productTotalsMap = new Map();
 
+        let currency = null;
+        let catalogMap = new Map();
+
         if (directDateCol) {
-            const storeRows = await importRecordModel.aggregate([
-                { $match: { owner, importId: salesCandidate._id } },
-                {
-                    $project: {
-                        _id: 0,
-                        datePrefix: { $substrCP: [getTrimmedString(directDateCol), 0, 10] },
-                        isCanceled: getIsCanceledExpr(directStatusCol),
-                        orderId: orderCol ? getTrimmedString(orderCol) : { $literal: "" },
-                        amount: amountCol ? getNumericField(amountCol) : { $literal: 0 },
-                        qty: qtyCol ? getNumericField(qtyCol) : { $literal: 1 }
-                    }
-                },
-                { $match: { datePrefix: { $ne: "" }, isCanceled: false } },
-                {
-                    $group: {
-                        _id: { datePrefix: "$datePrefix", orderId: "$orderId" },
-                        revenue: { $sum: { $ifNull: ["$amount", 0] } },
-                        units: { $sum: { $ifNull: ["$qty", qtyCol ? 0 : 1] } }
-                    }
-                }
-            ]).allowDiskUse(true);
+            // Run independent MongoDB queries at the same time using Promise.all()
+            const [resolvedCurrency, loadedCatalog, exclAgg, storeRows, prodRows] = await Promise.all([
+                resolveCurrency(owner, salesCandidate, "demand"),
+                loadProductCatalogMap(owner, imports, salesCandidate._id, "demand"),
+                directStatusCol && orderCol
+                    ? logTime("demand.excludedOrders", () =>
+                        importRecordModel.aggregate([
+                            { $match: { owner, importId: salesCandidate._id } },
+                            {
+                                $project: {
+                                    _id: 0,
+                                    orderId: getTrimmedString(orderCol),
+                                    statusNorm: getNormalizedStatusExpr(directStatusCol),
+                                    isCanceled: getIsCanceledExpr(directStatusCol)
+                                }
+                            },
+                            { $match: { orderId: { $ne: "" }, isCanceled: true } },
+                            {
+                                $group: {
+                                    _id: "$orderId",
+                                    excludedStatus: { $max: "$statusNorm" }
+                                }
+                            },
+                            {
+                                $group: {
+                                    _id: null,
+                                    ordersCount: { $sum: 1 },
+                                    statusesFound: { $addToSet: "$excludedStatus" }
+                                }
+                            }
+                        ]).allowDiskUse(true)
+                    )
+                    : Promise.resolve([]),
+                logTime("demand.storeRows", () =>
+                    importRecordModel.aggregate([
+                        { $match: { owner, importId: salesCandidate._id } },
+                        {
+                            $project: {
+                                _id: 0,
+                                datePrefix: { $substrCP: [getTrimmedString(directDateCol), 0, 10] },
+                                isCanceled: getIsCanceledExpr(directStatusCol),
+                                orderId: orderCol ? getTrimmedString(orderCol) : { $literal: "" },
+                                amount: amountCol ? getNumericField(amountCol) : { $literal: 0 },
+                                qty: qtyCol ? getNumericField(qtyCol) : { $literal: 1 }
+                            }
+                        },
+                        { $match: { datePrefix: { $ne: "" }, isCanceled: false } },
+                        {
+                            $group: {
+                                _id: { datePrefix: "$datePrefix", orderId: "$orderId" },
+                                revenue: { $sum: { $ifNull: ["$amount", 0] } },
+                                units: { $sum: { $ifNull: ["$qty", qtyCol ? 0 : 1] } }
+                            }
+                        }
+                    ]).allowDiskUse(true)
+                ),
+                productCol
+                    ? logTime("demand.prodRows", () =>
+                        importRecordModel.aggregate([
+                            { $match: { owner, importId: salesCandidate._id } },
+                            {
+                                $project: {
+                                    _id: 0,
+                                    productId: getTrimmedString(productCol),
+                                    datePrefix: { $substrCP: [getTrimmedString(directDateCol), 0, 10] },
+                                    isCanceled: getIsCanceledExpr(directStatusCol),
+                                    amount: amountCol ? getNumericField(amountCol) : { $literal: 0 },
+                                    qty: qtyCol ? getNumericField(qtyCol) : { $literal: 1 }
+                                }
+                            },
+                            { $match: { productId: { $ne: "" }, datePrefix: { $ne: "" }, isCanceled: false } },
+                            {
+                                $group: {
+                                    _id: { productId: "$productId", datePrefix: "$datePrefix" },
+                                    units: { $sum: { $ifNull: ["$qty", qtyCol ? 0 : 1] } },
+                                    revenue: { $sum: { $ifNull: ["$amount", 0] } }
+                                }
+                            }
+                        ]).allowDiskUse(true)
+                    )
+                    : Promise.resolve([])
+            ]);
+
+            currency = resolvedCurrency;
+            catalogMap = loadedCatalog;
+
+            if (exclAgg.length > 0) {
+                excludedOrdersCount = exclAgg[0].ordersCount || 0;
+                excludedStatusesLabel = formatExcludedStatusesLabel(exclAgg[0].statusesFound || []);
+            }
 
             const monthOrderSets = new Map();
 
@@ -651,65 +746,78 @@ const demand = async (req, res) => {
                 if (cur) cur.orders = orderSet.size;
             });
 
-            if (productCol) {
-                const prodRows = await importRecordModel.aggregate([
-                    { $match: { owner, importId: salesCandidate._id } },
-                    {
-                        $project: {
-                            _id: 0,
-                            productId: getTrimmedString(productCol),
-                            datePrefix: { $substrCP: [getTrimmedString(directDateCol), 0, 10] },
-                            isCanceled: getIsCanceledExpr(directStatusCol),
-                            amount: amountCol ? getNumericField(amountCol) : { $literal: 0 },
-                            qty: qtyCol ? getNumericField(qtyCol) : { $literal: 1 }
-                        }
-                    },
-                    { $match: { productId: { $ne: "" }, datePrefix: { $ne: "" }, isCanceled: false } },
-                    {
-                        $group: {
-                            _id: { productId: "$productId", datePrefix: "$datePrefix" },
-                            units: { $sum: { $ifNull: ["$qty", qtyCol ? 0 : 1] } },
-                            revenue: { $sum: { $ifNull: ["$amount", 0] } }
-                        }
-                    }
-                ]).allowDiskUse(true);
+            prodRows.forEach((row) => {
+                const mk = getMonthKey(row._id.datePrefix);
+                if (!mk) return;
+                const pid = row._id.productId;
+                const units = Number(row.units) || 0;
+                const rev = Number(row.revenue) || 0;
+                productTotalsMap.set(pid, (productTotalsMap.get(pid) || 0) + units);
 
-                prodRows.forEach((row) => {
-                    const mk = getMonthKey(row._id.datePrefix);
-                    if (!mk) return;
-                    const pid = row._id.productId;
-                    const units = Number(row.units) || 0;
-                    const rev = Number(row.revenue) || 0;
-                    productTotalsMap.set(pid, (productTotalsMap.get(pid) || 0) + units);
-
-                    if (!productMonthlyMap.has(pid)) productMonthlyMap.set(pid, new Map());
-                    const pm = productMonthlyMap.get(pid);
-                    const prev = pm.get(mk) || { units: 0, revenue: 0 };
-                    pm.set(mk, { units: prev.units + units, revenue: prev.revenue + rev });
-                });
-            }
+                if (!productMonthlyMap.has(pid)) productMonthlyMap.set(pid, new Map());
+                const pm = productMonthlyMap.get(pid);
+                const prev = pm.get(mk) || { units: 0, revenue: 0 };
+                pm.set(mk, { units: prev.units + units, revenue: prev.revenue + rev });
+            });
         } else {
-            // Case B: Group by (orderId, productId) inside MongoDB first so payload is small
-            const lineRows = await importRecordModel.aggregate([
-                { $match: { owner, importId: salesCandidate._id } },
-                {
-                    $project: {
-                        _id: 0,
-                        orderId: getTrimmedString(orderCol),
-                        productId: productCol ? getTrimmedString(productCol) : { $literal: "" },
-                        amount: amountCol ? getNumericField(amountCol) : { $literal: 0 },
-                        qty: qtyCol ? getNumericField(qtyCol) : { $literal: 1 }
-                    }
-                },
-                { $match: { orderId: { $ne: "" } } },
-                {
-                    $group: {
-                        _id: { orderId: "$orderId", productId: "$productId" },
-                        revenue: { $sum: { $ifNull: ["$amount", 0] } },
-                        units: { $sum: { $ifNull: ["$qty", qtyCol ? 0 : 1] } }
-                    }
+            // Case B: Run independent MongoDB queries at the same time using Promise.all()
+            const [resolvedCurrency, loadedCatalog, orderRows, lineRows] = await Promise.all([
+                resolveCurrency(owner, salesCandidate, "demand"),
+                loadProductCatalogMap(owner, imports, salesCandidate._id, "demand"),
+                logTime("demand.orderRows", () =>
+                    importRecordModel.aggregate([
+                        { $match: { owner, importId: dateFile.file._id } },
+                        {
+                            $project: {
+                                _id: 0,
+                                orderId: getTrimmedString(dateFile.orderCol),
+                                datePrefix: { $substrCP: [getTrimmedString(dateFile.dateCol), 0, 10] },
+                                statusNorm: getNormalizedStatusExpr(dateFile.statusCol),
+                                isCanceled: getIsCanceledExpr(dateFile.statusCol)
+                            }
+                        },
+                        { $match: { orderId: { $ne: "" } } }
+                    ]).allowDiskUse(true)
+                ),
+                logTime("demand.lineRows", () =>
+                    importRecordModel.aggregate([
+                        { $match: { owner, importId: salesCandidate._id } },
+                        {
+                            $project: {
+                                _id: 0,
+                                orderId: getTrimmedString(orderCol),
+                                productId: productCol ? getTrimmedString(productCol) : { $literal: "" },
+                                amount: amountCol ? getNumericField(amountCol) : { $literal: 0 },
+                                qty: qtyCol ? getNumericField(qtyCol) : { $literal: 1 }
+                            }
+                        },
+                        { $match: { orderId: { $ne: "" } } },
+                        {
+                            $group: {
+                                _id: { orderId: "$orderId", productId: "$productId" },
+                                revenue: { $sum: { $ifNull: ["$amount", 0] } },
+                                units: { $sum: { $ifNull: ["$qty", qtyCol ? 0 : 1] } }
+                            }
+                        }
+                    ]).allowDiskUse(true)
+                )
+            ]);
+
+            currency = resolvedCurrency;
+            catalogMap = loadedCatalog;
+
+            const excludedStatusesSet = new Set();
+            orderRows.forEach((row) => {
+                if (row.isCanceled) {
+                    canceledOrderSet.add(row.orderId);
+                    if (row.statusNorm) excludedStatusesSet.add(row.statusNorm);
+                    return;
                 }
-            ]).allowDiskUse(true);
+                const mk = getMonthKey(row.datePrefix);
+                if (mk) orderMonthMap.set(row.orderId, mk);
+            });
+            excludedOrdersCount = canceledOrderSet.size;
+            excludedStatusesLabel = formatExcludedStatusesLabel(Array.from(excludedStatusesSet));
 
             const monthOrderSets = new Map();
 
@@ -758,7 +866,6 @@ const demand = async (req, res) => {
             }));
 
         // Select top 40 products by volume with at least 4 distinct months for product forecasting
-        const catalogMap = await loadProductCatalogMap(owner, imports, salesCandidate._id);
         const topProductIds = Array.from(productTotalsMap.entries())
             .filter(([pid]) => (productMonthlyMap.get(pid)?.size || 0) >= 4)
             .sort((a, b) => b[1] - a[1])
@@ -784,13 +891,15 @@ const demand = async (req, res) => {
 
         const skippedCount = Math.max(0, productTotalsMap.size - topProductIds.length);
 
-        const mlResult = await mlService.predictDemand({
-            monthlyTotals,
-            productHistories,
-            horizon
-        });
+        const mlResult = await logTime("demand.mlService", () =>
+            mlService.predictDemand({
+                monthlyTotals,
+                productHistories,
+                horizon
+            })
+        );
 
-        return res.json({
+        const responseData = {
             ...mlResult,
             skippedProductsCount: (mlResult.skippedProductsCount || 0) + skippedCount,
             excludedOrdersCount,
@@ -798,7 +907,10 @@ const demand = async (req, res) => {
             currency: currency,
             currencySymbol: currency ? CURRENCY_SYMBOLS[currency] : "",
             sourceFile: salesCandidate.fileName
-        });
+        };
+
+        setCachedResult(cacheKey, responseData);
+        return res.json(responseData);
     } catch (error) {
         return handleMlError(res, error, "Demand Forecasting");
     }
@@ -808,7 +920,19 @@ const demand = async (req, res) => {
 const recommendations = async (req, res) => {
     try {
         const owner = req.user._id;
-        const imports = await getSellerImports(owner);
+        const forceRefresh = req.query?.refresh === "true";
+        const cacheKey = `${String(owner)}:recommendations`;
+
+        if (!forceRefresh) {
+            const cached = getCachedResult(cacheKey);
+            if (cached) {
+                console.log(`[ML Cache] HIT ${cacheKey}`);
+                return res.json(cached);
+            }
+        }
+        console.log(`[ML Cache] ${forceRefresh ? "BYPASS" : "MISS"} ${cacheKey}`);
+
+        const imports = await getSellerImports(owner, "recommendations");
 
         if (imports.length === 0) {
             return res.json({
@@ -865,37 +989,155 @@ const recommendations = async (req, res) => {
         const qtyCol = findHeader(salesFile.headers, HEADER_ALIASES.quantity);
         const statusCol = findHeader(salesFile.headers, HEADER_ALIASES.status);
 
-        const currency = await resolveCurrency(owner, salesFile);
-        const catalogMap = await loadProductCatalogMap(owner, imports, salesFile._id);
+        // Helper to count market-basket pairs from ALL eligible orders
+        const loadBasketCounts = async () => {
+            let totalOrders = 0;
+            let multiItemOrders = 0;
+            let cappedLargeOrdersCount = 0;
+            const productToIdx = new Map();
+            const idxToProduct = [];
+            const itemOrderCountMap = new Map();
+            const pairCountMap = new Map();
+            const MAX_BASKET_PAIR_SIZE = 100;
 
-        // 1. Product sales summary in MongoDB (eligible orders only, productName/category read directly when present)
-        const prodAgg = await importRecordModel.aggregate([
-            { $match: { owner, importId: salesFile._id } },
-            {
-                $project: {
-                    _id: 0,
-                    product: getTrimmedString(productCol),
-                    productName: productNameCol ? getTrimmedString(productNameCol) : { $literal: "" },
-                    category: categoryCol ? getTrimmedString(categoryCol) : { $literal: "" },
-                    orderId: orderCol ? getTrimmedString(orderCol) : { $literal: "" },
-                    amount: amountCol ? getNumericField(amountCol) : { $literal: 0 },
-                    qty: qtyCol ? getNumericField(qtyCol) : { $literal: 1 },
-                    isCanceled: getIsCanceledExpr(statusCol)
+            const getProductIdx = (pid) => {
+                if (!productToIdx.has(pid)) {
+                    productToIdx.set(pid, idxToProduct.length);
+                    idxToProduct.push(pid);
                 }
-            },
-            { $match: { product: { $ne: "" }, isCanceled: false } },
-            {
-                $group: {
-                    _id: "$product",
-                    productName: { $max: "$productName" },
-                    category: { $max: "$category" },
-                    salesRecords: { $sum: 1 },
-                    quantity: { $sum: { $ifNull: ["$qty", qtyCol ? 0 : 1] } },
-                    revenue: { $sum: { $ifNull: ["$amount", 0] } },
-                    orders: { $addToSet: "$orderId" }
+                return productToIdx.get(pid);
+            };
+
+            if (orderCol) {
+                const basketCursor = importRecordModel.aggregate([
+                    { $match: { owner, importId: salesFile._id } },
+                    {
+                        $project: {
+                            _id: 0,
+                            orderId: getTrimmedString(orderCol),
+                            product: getTrimmedString(productCol),
+                            isCanceled: getIsCanceledExpr(statusCol)
+                        }
+                    },
+                    { $match: { orderId: { $ne: "" }, product: { $ne: "" }, isCanceled: false } },
+                    {
+                        $group: {
+                            _id: "$orderId",
+                            products: { $addToSet: "$product" }
+                        }
+                    }
+                ]).allowDiskUse(true).cursor({ batchSize: 1000 });
+
+                for await (const doc of basketCursor) {
+                    const rawProducts = Array.isArray(doc.products) ? doc.products : [];
+                    if (rawProducts.length === 0) continue;
+
+                    // Ensure each distinct product_id is counted once per eligible order
+                    const uniqueProducts = [...new Set(rawProducts.map((p) => String(p).trim()).filter(Boolean))];
+                    if (uniqueProducts.length === 0) continue;
+
+                    totalOrders += 1;
+
+                    for (let i = 0; i < uniqueProducts.length; i++) {
+                        const pid = uniqueProducts[i];
+                        itemOrderCountMap.set(pid, (itemOrderCountMap.get(pid) || 0) + 1);
+                    }
+
+                    if (uniqueProducts.length >= 2) {
+                        multiItemOrders += 1;
+
+                        let basketForPairs = uniqueProducts;
+                        if (basketForPairs.length > MAX_BASKET_PAIR_SIZE) {
+                            cappedLargeOrdersCount += 1;
+                            basketForPairs = basketForPairs.slice(0, MAX_BASKET_PAIR_SIZE);
+                        }
+
+                        const indices = basketForPairs.map(getProductIdx).sort((a, b) => a - b);
+                        for (let i = 0; i < indices.length; i++) {
+                            const a = indices[i];
+                            for (let j = i + 1; j < indices.length; j++) {
+                                const key = `${a}:${indices[j]}`;
+                                pairCountMap.set(key, (pairCountMap.get(key) || 0) + 1);
+                            }
+                        }
+                    }
                 }
             }
-        ]).allowDiskUse(true);
+
+            return {
+                totalOrders,
+                multiItemOrders,
+                cappedLargeOrdersCount,
+                idxToProduct,
+                itemOrderCountMap,
+                pairCountMap
+            };
+        };
+
+        // Run independent MongoDB queries at the same time using Promise.all()
+        const [currency, catalogMap, prodAgg, exclAgg, basketResult] = await Promise.all([
+            resolveCurrency(owner, salesFile, "recommendations"),
+            loadProductCatalogMap(owner, imports, salesFile._id, "recommendations"),
+            logTime("recommendations.prodAgg", () =>
+                importRecordModel.aggregate([
+                    { $match: { owner, importId: salesFile._id } },
+                    {
+                        $project: {
+                            _id: 0,
+                            product: getTrimmedString(productCol),
+                            productName: productNameCol ? getTrimmedString(productNameCol) : { $literal: "" },
+                            category: categoryCol ? getTrimmedString(categoryCol) : { $literal: "" },
+                            orderId: orderCol ? getTrimmedString(orderCol) : { $literal: "" },
+                            amount: amountCol ? getNumericField(amountCol) : { $literal: 0 },
+                            qty: qtyCol ? getNumericField(qtyCol) : { $literal: 1 },
+                            isCanceled: getIsCanceledExpr(statusCol)
+                        }
+                    },
+                    { $match: { product: { $ne: "" }, isCanceled: false } },
+                    {
+                        $group: {
+                            _id: "$product",
+                            productName: { $max: "$productName" },
+                            category: { $max: "$category" },
+                            salesRecords: { $sum: 1 },
+                            quantity: { $sum: { $ifNull: ["$qty", qtyCol ? 0 : 1] } },
+                            revenue: { $sum: { $ifNull: ["$amount", 0] } },
+                            orders: { $addToSet: "$orderId" }
+                        }
+                    }
+                ]).allowDiskUse(true)
+            ),
+            orderCol && statusCol
+                ? logTime("recommendations.excludedOrders", () =>
+                    importRecordModel.aggregate([
+                        { $match: { owner, importId: salesFile._id } },
+                        {
+                            $project: {
+                                _id: 0,
+                                orderId: getTrimmedString(orderCol),
+                                statusNorm: getNormalizedStatusExpr(statusCol),
+                                isCanceled: getIsCanceledExpr(statusCol)
+                            }
+                        },
+                        { $match: { orderId: { $ne: "" }, isCanceled: true } },
+                        {
+                            $group: {
+                                _id: "$orderId",
+                                excludedStatus: { $max: "$statusNorm" }
+                            }
+                        },
+                        {
+                            $group: {
+                                _id: null,
+                                ordersCount: { $sum: 1 },
+                                statusesFound: { $addToSet: "$excludedStatus" }
+                            }
+                        }
+                    ]).allowDiskUse(true)
+                )
+                : Promise.resolve([]),
+            logTime("recommendations.basketCursor", loadBasketCounts)
+        ]);
 
         if (prodAgg.length === 0) {
             return res.json({
@@ -911,37 +1153,9 @@ const recommendations = async (req, res) => {
         // Track excluded unique orders & statuses for honest reporting
         let excludedOrdersCount = 0;
         let excludedStatusesLabel = "";
-        if (orderCol && statusCol) {
-            const exclAgg = await importRecordModel.aggregate([
-                { $match: { owner, importId: salesFile._id } },
-                {
-                    $project: {
-                        _id: 0,
-                        orderId: getTrimmedString(orderCol),
-                        statusNorm: getNormalizedStatusExpr(statusCol),
-                        isCanceled: getIsCanceledExpr(statusCol)
-                    }
-                },
-                { $match: { orderId: { $ne: "" }, isCanceled: true } },
-                {
-                    $group: {
-                        _id: "$orderId",
-                        excludedStatus: { $max: "$statusNorm" }
-                    }
-                },
-                {
-                    $group: {
-                        _id: null,
-                        ordersCount: { $sum: 1 },
-                        statusesFound: { $addToSet: "$excludedStatus" }
-                    }
-                }
-            ]).allowDiskUse(true);
-
-            if (exclAgg.length > 0) {
-                excludedOrdersCount = exclAgg[0].ordersCount || 0;
-                excludedStatusesLabel = formatExcludedStatusesLabel(exclAgg[0].statusesFound || []);
-            }
+        if (exclAgg.length > 0) {
+            excludedOrdersCount = exclAgg[0].ordersCount || 0;
+            excludedStatusesLabel = formatExcludedStatusesLabel(exclAgg[0].statusesFound || []);
         }
 
         const totalProducts = prodAgg.length;
@@ -965,79 +1179,14 @@ const recommendations = async (req, res) => {
             .slice(0, 10);
 
         // 2. Exact market-basket counts over 100% of eligible orders (NO 10,000-order truncation!)
-        let totalOrders = 0;
-        let multiItemOrders = 0;
-        let cappedLargeOrdersCount = 0;
-        const productToIdx = new Map();
-        const idxToProduct = [];
-        const itemOrderCountMap = new Map(); // pid -> exact eligible order count across ALL orders
-        const pairCountMap = new Map(); // "idxA:idxB" -> exact co-occurrence count across ALL multi-item orders
-        const MAX_BASKET_PAIR_SIZE = 100; // Safety guard only for extreme pathological wholesale orders
-
-        const getProductIdx = (pid) => {
-            if (!productToIdx.has(pid)) {
-                productToIdx.set(pid, idxToProduct.length);
-                idxToProduct.push(pid);
-            }
-            return productToIdx.get(pid);
-        };
-
-        if (orderCol) {
-            const basketCursor = importRecordModel.aggregate([
-                { $match: { owner, importId: salesFile._id } },
-                {
-                    $project: {
-                        _id: 0,
-                        orderId: getTrimmedString(orderCol),
-                        product: getTrimmedString(productCol),
-                        isCanceled: getIsCanceledExpr(statusCol)
-                    }
-                },
-                { $match: { orderId: { $ne: "" }, product: { $ne: "" }, isCanceled: false } },
-                {
-                    $group: {
-                        _id: "$orderId",
-                        products: { $addToSet: "$product" }
-                    }
-                }
-            ]).allowDiskUse(true).cursor({ batchSize: 1000 });
-
-            for await (const doc of basketCursor) {
-                const rawProducts = Array.isArray(doc.products) ? doc.products : [];
-                if (rawProducts.length === 0) continue;
-
-                // Ensure each distinct product_id is counted once per eligible order
-                const uniqueProducts = [...new Set(rawProducts.map((p) => String(p).trim()).filter(Boolean))];
-                if (uniqueProducts.length === 0) continue;
-
-                totalOrders += 1;
-
-                // Increment single-product order frequency across ALL eligible orders (single + multi-item)
-                for (let i = 0; i < uniqueProducts.length; i++) {
-                    const pid = uniqueProducts[i];
-                    itemOrderCountMap.set(pid, (itemOrderCountMap.get(pid) || 0) + 1);
-                }
-
-                if (uniqueProducts.length >= 2) {
-                    multiItemOrders += 1;
-
-                    let basketForPairs = uniqueProducts;
-                    if (basketForPairs.length > MAX_BASKET_PAIR_SIZE) {
-                        cappedLargeOrdersCount += 1;
-                        basketForPairs = basketForPairs.slice(0, MAX_BASKET_PAIR_SIZE);
-                    }
-
-                    const indices = basketForPairs.map(getProductIdx).sort((a, b) => a - b);
-                    for (let i = 0; i < indices.length; i++) {
-                        const a = indices[i];
-                        for (let j = i + 1; j < indices.length; j++) {
-                            const key = `${a}:${indices[j]}`;
-                            pairCountMap.set(key, (pairCountMap.get(key) || 0) + 1);
-                        }
-                    }
-                }
-            }
-        }
+        const {
+            totalOrders,
+            multiItemOrders,
+            cappedLargeOrdersCount,
+            idxToProduct,
+            itemOrderCountMap,
+            pairCountMap
+        } = basketResult;
 
         // Apply sensible minimum co-order threshold matching the Python ML service
         const minCoOrders =
@@ -1085,20 +1234,22 @@ const recommendations = async (req, res) => {
             attachProductMeta(pair.productB);
         });
 
-        const mlResult = await mlService.predictRecommendations({
-            topProducts,
-            orderBaskets: [],
-            pairCounts,
-            itemOrderCounts,
-            totalOrders,
-            multiItemOrders,
-            lowActivityCount,
-            totalProducts,
-            productNames,
-            productCategories
-        });
+        const mlResult = await logTime("recommendations.mlService", () =>
+            mlService.predictRecommendations({
+                topProducts,
+                orderBaskets: [],
+                pairCounts,
+                itemOrderCounts,
+                totalOrders,
+                multiItemOrders,
+                lowActivityCount,
+                totalProducts,
+                productNames,
+                productCategories
+            })
+        );
 
-        return res.json({
+        const responseData = {
             ...mlResult,
             excludedOrdersCount,
             excludedStatusesLabel,
@@ -1106,7 +1257,10 @@ const recommendations = async (req, res) => {
             currency: currency,
             currencySymbol: currency ? CURRENCY_SYMBOLS[currency] : "",
             sourceFile: salesFile.fileName
-        });
+        };
+
+        setCachedResult(cacheKey, responseData);
+        return res.json(responseData);
     } catch (error) {
         return handleMlError(res, error, "AI Recommendations");
     }
@@ -1115,5 +1269,6 @@ const recommendations = async (req, res) => {
 module.exports = {
     segmentation,
     demand,
-    recommendations
+    recommendations,
+    clearUserMlCache
 };
