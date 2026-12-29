@@ -1,157 +1,238 @@
 # ProductPulse AI
+### Seller-Focused E-Commerce Business Intelligence Platform
 
-### Seller-Focused E-Commerce Business Intelligence SaaS Platform
+ProductPulse AI is a web-based business intelligence platform designed to help e-commerce sellers understand their business performance through data analytics and machine learning.
 
-ProductPulse AI helps e-commerce sellers upload their own CSV datasets and automatically analyze revenue, orders, sales trends, demand forecasts, customer segments, and product recommendations — isolated strictly per seller account.
+Sellers can upload their own CSV datasets and explore important business insights, including revenue, orders, customer behavior, sales trends, demand forecasts, and product purchasing patterns.
 
----
+The main goal of this project is to make e-commerce data easier to understand and help sellers make better business decisions.
 
-## Architecture
+## Key Features
 
-| Service | Tech Stack | Default Port |
-| :--- | :--- | :--- |
-| Frontend | React 19, Vite, Tailwind CSS v4, Axios | `5173` |
-| Backend API | Node.js, Express 5, MongoDB Atlas (Mongoose 9), JWT (`httpOnly` cookies), `bcryptjs` | `5000` |
-| ML Service | Python 3.11, FastAPI, Uvicorn, Pandas, NumPy, Scikit-learn | `8000` |
+- **Business Analytics:** Track revenue, orders, products, customers, average order value, and sales trends.
+- **Demand Forecasting:** Analyze historical sales data and estimate future demand.
+- **Customer Segmentation:** Group customers based on purchasing behavior using RFM analysis and K-Means clustering.
+- **AI Recommendations:** Analyze products purchased together using association analysis.
+- **CSV Data Upload:** Upload and process seller-specific e-commerce datasets.
+- **User Authentication:** Secure registration and login using JWT authentication.
+- **Business Workspace:** Manage business data through a separate seller workspace.
+- **Data Isolation:** Keep each seller's business information separate.
 
----
+## Technology Stack
 
-## Environment Setup
+| Part | Technologies |
+|---|---|
+| Frontend | React, Vite, Tailwind CSS, Axios, React Router |
+| Backend | Node.js, Express.js |
+| Database | MongoDB Atlas, Mongoose |
+| Authentication | JWT, bcryptjs, HTTP-only Cookies |
+| Machine Learning | Python, FastAPI, Pandas, NumPy, Scikit-learn |
+| Model Support | Joblib |
 
-Copy the example files before running locally:
+## Project Architecture
 
-1. `backend/.env.example` → `backend/.env`
-   - `PORT=5000`
-   - `NODE_ENV=development`
-   - `MONGO_URI=<your MongoDB Atlas connection string>`
-   - `JWT_SECRET=<long random secret>`
-   - `CLIENT_URL=http://localhost:5173`
-   - `ML_SERVICE_URL=http://127.0.0.1:8000`
-   - `CUSTOM_DNS=false` (set to `true` only if your local network needs Google DNS for MongoDB SRV lookup)
-2. `frontend/.env.example` → `frontend/.env`
-   - `VITE_API_URL=http://localhost:5000`
+The application is divided into three main services:
 
-Never commit `.env` files, passwords, JWT secrets, or raw datasets.
+**1. Frontend**
+- Built with React and Vite.
+- Provides the seller dashboard and user interface.
+- Handles CSV uploads and displays analytics and ML results.
 
----
+**2. Backend**
+- Built with Node.js and Express.js.
+- Handles authentication, workspaces, CSV processing, and database operations.
+- Connects the frontend with the Python ML service.
 
-## How to Run Locally (3 Terminals)
+**3. Machine Learning Service**
+- Built with Python and FastAPI.
+- Processes uploaded business data.
+- Performs demand forecasting, customer segmentation, and product recommendation analysis.
 
-### 1. Python ML Service (Port 8000)
+### Application Workflow
 
-```powershell
+1. Seller registers or logs in.
+2. Seller uploads a business CSV dataset.
+3. Backend validates and stores the data in MongoDB.
+4. Analytics services calculate business metrics.
+5. Required data is sent to the ML service.
+6. Machine learning services perform the analysis.
+7. Results are displayed on the dashboard.
+
+## Project Folder Structure
+
+```text
+PRODUCTPLUSE-AI/
+│
+├── frontend/
+│   ├── public/
+│   ├── src/
+│   │   ├── assets/
+│   │   ├── components/
+│   │   ├── pages/
+│   │   ├── services/
+│   │   ├── App.jsx
+│   │   └── main.jsx
+│   ├── .env.example
+│   ├── package.json
+│   └── vite.config.js
+│
+├── backend/
+│   ├── config/
+│   ├── controllers/
+│   ├── middleware/
+│   ├── models/
+│   ├── routes/
+│   ├── services/
+│   ├── server.js
+│   ├── .env.example
+│   └── package.json
+│
+├── ml-service/
+│   ├── models/
+│   ├── services/
+│   ├── tests/
+│   ├── main.py
+│   └── requirements.txt
+│
+├── .gitignore
+└── README.md
+```
+
+## Installation and Setup
+
+### Requirements
+
+- Node.js and npm
+- Python 3.11
+- MongoDB Atlas account
+- Git
+
+### 1. Clone the Repository
+
+```bash
+git clone https://github.com/Deepakkr-99/PRODUCTPLUSE-AI.git
+cd PRODUCTPLUSE-AI
+```
+
+### 2. Configure Environment Variables
+
+Create `.env` files using the provided `.env.example` files.
+
+Backend environment:
+
+```env
+PORT=5000
+MONGO_URI=your_mongodb_connection_string
+JWT_SECRET=your_secret_key
+CLIENT_URL=http://localhost:5173
+ML_SERVICE_URL=http://127.0.0.1:8000
+```
+
+Frontend environment:
+
+```env
+VITE_API_URL=http://localhost:5000
+```
+
+Use your own database connection and secret values. Do not commit `.env` files to GitHub.
+
+### 3. Start the ML Service
+
+Open the first terminal:
+
+```bash
 cd ml-service
 .\venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-Verify: `http://127.0.0.1:8000/health`
+### 4. Start the Backend
 
-### 2. Node.js Backend API (Port 5000)
+Open the second terminal:
 
-```powershell
+```bash
 cd backend
 npm install
 npm run dev
 ```
 
-Verify: `http://localhost:5000/api/health` (reports MongoDB + ML service status)
+### 5. Start the Frontend
 
-### 3. React Frontend (Port 5173)
+Open the third terminal:
 
-```powershell
+```bash
 cd frontend
 npm install
 npm run dev
 ```
 
-Open `http://localhost:5173` (Public Home Page → Register / Login → Seller Dashboard).
+Open the application:
 
----
+`http://localhost:5173`
 
-## API Reference
+## Main Dashboard Modules
 
-### Backend (`http://localhost:5000`)
+| Module | Description |
+|---|---|
+| Business Analytics | Displays important business performance metrics and sales trends. |
+| Demand Forecasting | Estimates future sales using historical data. |
+| Customer Segmentation | Groups customers based on their purchasing patterns. |
+| AI Recommendations | Identifies products frequently purchased together. |
 
-| Method | Endpoint | Auth | Purpose |
-| :--- | :--- | :--- | :--- |
-| `GET` | `/api/health` | Public | Reports backend, MongoDB, and ML service status |
-| `POST` | `/api/auth/register` | Public | Register seller account (`name`, `email`, `password`) |
-| `POST` | `/api/auth/login` | Public | Authenticate seller & set `httpOnly` JWT cookie |
-| `POST` | `/api/auth/logout` | Public | Clear authentication cookie |
-| `GET` | `/api/auth/me` | JWT Cookie | Fetch logged-in seller profile |
-| `GET` / `POST` | `/api/workspaces` | JWT Cookie | Get or auto-create `"My Business"` workspace |
-| `POST` | `/api/imports/csv` | JWT Cookie | Validate & import CSV (max 50 MB, SHA-256 duplicate check) |
-| `GET` | `/api/imports` | JWT Cookie | List seller's uploaded CSV files & completion status |
-| `DELETE` | `/api/imports/:id` | JWT Cookie | Delete a seller's uploaded dataset & its rows |
-| `GET` | `/api/analytics` | JWT Cookie | Revenue, orders, products, customers, AOV, monthly trend, top 5 products |
-| `GET` | `/api/ml/segmentation` | JWT Cookie | Seller-specific RFM customer segmentation (via FastAPI) |
-| `GET` | `/api/ml/demand?horizon=3` | JWT Cookie | Seller-specific store & product demand forecast (1–3 months) |
-| `GET` | `/api/ml/recommendations` | JWT Cookie | Seller-specific top products, bundle pairs, and suggestions |
+## CSV Data Processing
 
-### ML Service (`http://127.0.0.1:8000`)
+ProductPulse AI supports seller-uploaded CSV datasets.
 
-| Method | Endpoint | Purpose |
-| :--- | :--- | :--- |
-| `GET` | `/health` | Service status & count of preserved legacy `.pkl` files |
-| `POST` | `/segmentation` (alias `/predict/segmentation`) | Dynamic RFM K-Means / rule-based segmentation on seller payload |
-| `POST` | `/demand` (alias `/predict/demand`) | Chronologically validated forecast (`MAE`, `WAPE`, `MAPE`) on seller payload |
-| `POST` | `/recommendations` (alias `/predict/recommendations`) | Market-basket co-purchase rules (`support`, `confidence`, `lift`) on seller payload |
+The system identifies available business information such as:
 
----
+- Order IDs
+- Customer IDs
+- Product IDs
+- Order dates
+- Sales amounts
+- Quantities
+- Order status
+- Currency information
 
-## CSV Upload Format Guide
+The available analytics depend on the columns and quality of the uploaded dataset. Compatible multi-file datasets can also be processed using available IDs to connect related records.
 
-All datasets are uploaded from the single central **Upload Business Data** page (`/upload-data`).
+## Machine Learning Approach
 
-You may upload either:
-- **Single-file sales CSV** (e.g., `order_id`, `order_date`, `customer_id` / `customer_unique_id`, `product_id` / `product_name`, `quantity`, `total_amount` / `revenue` / `price`).
-- **Multi-file e-commerce CSVs** (e.g., separate `orders`, `order_items`, `customers`, `products`, and `payments` CSVs). Files are classified automatically by headers (`detectedType`) and joined safely by matching IDs without mixing catalog rows into sales counts.
+- **Demand Forecasting:** Uses historical sales patterns to estimate future demand and evaluate forecast errors.
+- **Customer Segmentation:** Uses Recency, Frequency, and Monetary values with K-Means clustering.
+- **AI Recommendations:** Uses Support, Confidence, and Lift to analyze product combinations.
 
-### Supported Flexible Column Names
+The system also includes preserved legacy Olist model files and the original training notebook. Current seller-facing analytics and ML features are designed to work with uploaded business datasets.
 
-- **Orders:** `order_id`, `order_number`, `transaction_id`, `invoice_no`
-- **Customers:** `customer_unique_id`, `customer_email`, `email`, `customer_id`, `buyer_id`
-- **Products:** `product_id`, `sku`, `product_code`, `product_name`, `item_name`, `product`
-- **Dates:** `order_date`, `purchase_date`, `order_purchase_timestamp`, `sale_date`, `invoice_date`, `date`, `created_at`
-- **Amounts:** `revenue`, `sales_amount`, `total_amount`, `total_price`, `order_value`, `amount`, `sales`, `price`, `payment_value`
-- **Quantity:** `quantity`, `qty`, `product_quantity`, `units_sold`
-- **Status (optional):** `order_status`, `status` (excludes `canceled`, `cancelled`, `unavailable`, `refunded`, `returned`)
-- **Currency (optional):** `currency`, `currency_code`
+## Security
 
-### Automatic Currency Detection
+- JWT-based authentication.
+- Password hashing with bcryptjs.
+- HTTP-only authentication cookies.
+- Protected API routes.
+- Seller-specific data access.
+- CSV validation and duplicate upload checks.
+- Environment variables for sensitive configuration.
 
-Detects **`INR` (`₹`)**, **`USD` (`$`)**, **`BRL` (`R$`)**, and **`EUR` (`€`)** only when reliable evidence exists (uniform currency column, explicit header tag like `Revenue (USD)`, or unambiguous symbols). If missing or mixed, values display cleanly without guessing.
+## Testing
 
----
+Frontend checks:
 
-## Legacy Model Artifacts
-
-The 6 original Olist `.pkl` artifacts in `ml-service/models/` and `ml-service/ProductPulse_AI_Training.ipynb` are preserved untouched as archived baselines:
-
-- `customer_segmentation.pkl` / `customer_scaler.pkl` / `customer_data.pkl`
-- `demand_forecasting.pkl` / `demand_data.pkl`
-- `product_recommendations.pkl`
-
-Because these artifacts were trained on static Olist data (`scikit-learn 1.3.2` vs runtime `1.9.1`, `R² = 0.000445` on demand forecasting, and `frequency = 1` for all rows due to grouping by `customer_id` instead of `customer_unique_id`), seller-facing APIs **do not** serve static Olist predictions. All BI modules run exclusively on the logged-in seller's uploaded CSV data.
-
----
-
-## Known Limitations
-
-- **Profit is not calculated** unless actual cost/COGS columns are added in a future release.
-- **Inventory restock quantities are not invented** because no stock-on-hand dataset is required.
-- **Product-level demand forecasting** requires at least **4 active sales months** per product; store-level forecasting requires at least **3 months** (with `MAE`/`WAPE` validation shown when 6+ months exist).
-- **Large CSV uploads** use Multer `memoryStorage` (50 MB cap); high-concurrency production deployments should switch to disk/stream uploads.
-- **Live end-to-end DB/browser verification** requires your local MongoDB Atlas credentials (`backend/.env`) and all 3 services running outside the sandbox.
-
----
-
-## Frontend Production Build
-
-```powershell
+```bash
 cd frontend
 npm run lint
 npm run build
 ```
 
-Output is generated in `frontend/dist/`.
+Backend and ML service tests are available in their respective project folders.
+
+## Future Improvements
+
+- More forecasting and evaluation methods.
+- Advanced inventory analytics.
+- Detailed business reports.
+- Additional data visualization.
+- Improved production deployment and monitoring.
+
+---
+
+**ProductPulse AI — Turning E-Commerce Data into Business Insights.**
